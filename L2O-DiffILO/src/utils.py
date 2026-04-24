@@ -51,8 +51,23 @@ def instance2graph(path):
 
 
 def gumbel_sample(logits: torch.Tensor, N: int, tau: float=1.0):
+    """
+    Gumbel-Softmax reparameterization for sampling binary solutions (Section 3.2, Lemma 1).
+
+    Given logits τ(x̂) = log(x̂/(1-x̂)) from the GNN, sample N binary vectors
+    using the relaxed Bernoulli distribution ξ(x̂; ε) (Theorem 4).
+    The 'hard=True' option returns one-hot (binary) samples while allowing
+    gradient flow through the soft approximation (straight-through estimator).
+
+    Args:
+        logits: GNN output logits of shape [n_vars], representing τ(x̂_i)
+        N: number of solutions to sample (K in Eq. 7)
+        tau: temperature parameter (τ=1.0 used in DiffILO)
+    Returns:
+        Binary samples of shape [N, n_vars]
+    """
     logits = logits.reshape(-1, 1)
     logits = logits.repeat(N, 1, 1)
-    # logits = torch.cat([-logits, logits], dim=-1)
+    # Construct 2-class logits [log(1-x̂), log(x̂)] for Gumbel-Softmax
     logits = torch.cat([torch.zeros_like(logits), logits], dim=-1)
     return torch.nn.functional.gumbel_softmax(logits, tau=tau, hard=True)[:,:,1]

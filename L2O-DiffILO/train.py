@@ -1,3 +1,15 @@
+"""
+DiffILO Training Script (Section 3.3, Appendix C.2).
+
+Implements the unsupervised training loop for the DiffILO framework:
+  1. The GNN predictor f_θ outputs logits → probabilities x̂ = σ(f_θ(G))
+  2. Solutions are sampled via Gumbel-Softmax reparameterization (Section 3.2)
+  3. The differentiable merit function F_μ(x̂) = c^T x̂ + μ Σ φ̂_j(x̂) (Eq. P4)
+     is minimized via gradient descent, simultaneously optimizing the ILP
+     and the predictor parameters — no solver labels needed.
+  4. The penalty coefficient μ is adaptively updated (Appendix C.2).
+"""
+
 import os
 import torch
 from torch_geometric.loader import DataLoader
@@ -76,7 +88,9 @@ class Trainer:
         }
         self.lr_scheduler = scheduler_map[config.optim.lr.scheduler]()
         
-        # Store configuration parameters
+        # Penalty coefficient μ for the merit function F_μ (Eq. P3, Appendix C.2).
+        # μ balances objective minimization vs. constraint satisfaction.
+        # Adaptively updated each epoch: μ ← μ + step_size * (avg_violation - target_value)
         self.mu = config.mu.init
         self.mu_step = config.mu.step
         self.mu_step_size = config.mu.step_size
@@ -149,23 +163,28 @@ class Trainer:
             batch_best_obj = 0
             batch_mean_obj = 0
             
-            # Process each graph in batch
+            # Process each graph (ILP instance) in the batch
             for i, g in enumerate(batch):
-                # Sample solutions
+                # Sample binary solutions via Gumbel-Softmax reparameterization (Section 3.2).
+                # ξ(x̂;ε) gives differentiable "hard" binary samples while allowing gradient flow.
                 x = gumbel_sample(logits[i], self.num_samples, 1.0).float().reshape(self.num_samples, -1)
-                
-                # Get problem matrices
+
+                # ILP standard form: min c^T x  s.t. Ax ≤ b, x ∈ {0,1}^n  (Eq. P1)
                 A = g.A.cuda()
                 b = g.b.cuda()
                 c = g.c.cuda()
 
-                # Calculate objectives
+                # Compute the merit function F_μ(x̂) = c^T x̂ + μ Σ φ̂_j(x̂)  (Eq. P4)
+                # - obj = c^T x̂: expected objective value (using Bernoulli probabilities)
+                # - cons_pos = E[max(Ax - b, 0)]: expected constraint violation (Eq. 3)
+                #   estimated via K Gumbel-Softmax samples (Theorem 4)
                 p = torch.sigmoid(logits[i])
                 obj = (p * c).sum()
                 cons_pos = torch.relu(A @ x.T - b).mean(dim=1, keepdim=True)
                 entropy = -(p * torch.log(p + 1e-8) + (1 - p) * torch.log(1 - p + 1e-8)).sum()
-                
-                # Calculate loss based on config
+
+                # Compute loss: F_μ = obj + μ * penalty  (Eq. P3/P4)
+                # "normalize" variant normalizes by coefficient norms for numerical stability
                 if self.loss_config == "normalize" and torch.norm(c) > 0:
                     num_nonzero = torch.count_nonzero(cons_pos)
                     loss = obj / torch.norm(c) + self.mu * (1 / torch.norm(A, dim=1) * cons_pos.squeeze()).sum() / num_nonzero if num_nonzero > 0 else obj / torch.norm(c)
@@ -176,8 +195,8 @@ class Trainer:
                 elif self.loss_config == "nonzero_mean":
                     num_nonzero = torch.count_nonzero(cons_pos)
                     loss = obj + self.mu * cons_pos.mean() / num_nonzero if num_nonzero > 0 else obj
-                
-                # Validation metrics
+
+                # Evaluate solution quality: sample 500 solutions, find best feasible one
                 with torch.no_grad():
                     xx = gumbel_sample(logits[i], 500, 1.0).float().reshape(500, -1)
                     idx = torch.where(torch.relu(A @ xx.T - b).sum(0) == 0)[0]
@@ -235,7 +254,9 @@ class Trainer:
             tb_writter.add_histogram("Prediction/pred", torch.sigmoid(vars_o), self.step)
             tb_writter.add_histogram("Prediction/logits", vars_o, self.step)
         
-        # Update learning rate and mu
+        # Update learning rate (cosine annealing) and adaptively adjust μ (Appendix C.2).
+        # μ increases when avg constraint violation exceeds target, decreases otherwise,
+        # clamped to [mu_min, mu_max] for stability.
         self.lr_scheduler.step()
         self.mu = self.mu + self.mu_step_size * (epoch_cons / num_samples - self.mu_value)
         self.mu = max(min(self.mu, self.mu_max), self.mu_min)
